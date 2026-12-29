@@ -1,0 +1,323 @@
+`timescale 1ns/1ps
+`default_nettype none
+// Standalone transport test. Each slice emulates single-beat AXI and E32
+// responses, not cache execution. Tags can repeat at different clients.
+module tb_yang_noc;
+  import yang_noc_pkg::*;
+  logic clk, rst_n, hold_new, idle;
+  logic [5:0] v, ready, rv, rr;
+  client_req_t [5:0] req;
+  client_rsp_t [5:0] rsp;
+  slice_req_t [3:0] l2;
+  slice_rsp_t [3:0] ret;
+  yang_noc dut (
+    .clk(clk),.rst_n(rst_n),.i_hold_new(hold_new),.o_idle(idle),
+    .i_req_valid(v),.o_req_ready(ready),.i_req(req),
+    .o_rsp_valid(rv),.i_rsp_ready(rr),.o_rsp(rsp),
+    .o_l2(l2),.i_l2(ret)
+  );
+
+  integer tick, accepted, completed, pf_in, pf_out, num_at, aw_first, w_first;
+  integer sent[0:5], target[0:5];
+  integer phase, phase_start, consecutive, peak, drained;
+  logic [31:0] rnd;
+  logic [15:0] paths;
+  logic [5:0] rsp_stall;
+  client_rsp_t [5:0] held;
+  logic [8191:0] busy, seen;
+  client_req_t expected [0:8191];
+  logic [3:0] got_aw, got_w, have_atom;
+  slice_req_t [3:0] old, saved_aw, saved_w;
+  slice_rsp_t [3:0] old_ret;
+  logic [3:0] rd_stall, aw_stall, w_stall, at_stall;
+  integer saw_error, no_value, read_run, read_peak, max_wait;
+  integer waiting[0:5];
+  integer hazard_stage;
+
+  // Independent reference uses the expanded two-stage L2 equation.
+  function automatic integer ref_slice(input logic [39:0] pa);
+    logic [22:0] t;
+    logic [7:0] g;
+    logic [1:0] s;
+    t=pa[39:17];
+    g=pa[16:9] ^ {^(t & 23'h202),^(t & 23'h104),^(t & 23'h88),^(t & 23'h42),
+                  ^(t & 23'h820),^(t & 23'h11),^(t & 23'h2008),^(t & 23'h1004)};
+    s=pa[8:7] ^ {^({t,g}&31'h2228),^({t,g}&31'h40144)};
+    return int'(s);
+  endfunction
+  function automatic gid_t key(input integer c, input logic [9:0] tag);
+    logic [1:0] cid;
+    cid=(c%3==0)?2'd1:(c%3==1)?2'd3:2'd2;
+    return {c>=3,cid,tag};
+  endfunction
+  function automatic logic [255:0] pattern(input gid_t id, input logic [39:0] pa);
+    return {4{11'h523,id,pa}};
+  endfunction
+  function automatic client_req_t stimulus(input integer c, input integer i);
+    client_req_t x;
+    integer port, d;
+    x='0;
+    port=(c/3)*2+(c%3==2 ? 1:0);
+    d=(port+i/4)%4;
+    x.kind=RD;
+    x.ctrl.pa=(d<<7) | ((i%4)<<5);
+    x.ctrl.evict=1; x.ctrl.size=5;
+    if (phase==1 || phase==4) begin
+      x.kind=phase==1 ? WR : RD;
+      x.ctrl.pa=(port<<7) | ((i%4)<<5);
+    end
+    if (phase==2) begin
+      x.ctrl.pa=(40'hc9327_89a20 * (i+1) + c*32);
+      if (c%3!=1) begin
+        case ((i+c)%8)
+          0,4: x.kind=WR;
+          1: x.kind=PF;
+          3,5: x.kind=c%3==0 ? AT : RD;
+          default: x.kind=RD;
+        endcase
+      end
+    end
+    if (phase==5) x.ctrl.pa=40'h1234567800 | ((i%4)<<5);
+    if (phase==3) begin
+      x.ctrl.pa=40'h4000;
+      x.kind=(i==0 || i==2) ? AT : (i==1 ? WR : RD);
+    end
+    if (x.kind==AT) begin
+      x.ctrl.pa[4:2]=i%8;
+      x.ctrl.atomic_op=(i%8==3) ? 11 : 0;
+      x.ctrl.sem=0; x.ctrl.scope=3; x.ctrl.size=2;
+      x.ctrl.return_enable=(i%8!=5);
+    end
+    if (x.kind==PF) x.ctrl.evict=0;
+    x.tag = (c%3==0) ? (i*4+(x.kind==RD ? x.ctrl.pa[6:5] : 0)) :
+            ((c%3==2 && x.kind==WR) ? i+416 : i);
+    x.data = {8{32'hb00c0000+32'(c*1024+i)}};
+    x.data[63:32]=32'h12340000+i;
+    x.mask = 32'h5555ffff ^ i;
+    return x;
+  endfunction
+
+  task automatic check_route(input integer s,input gid_t id,input logic [39:0] pa,
+                             input logic [1:0] kind);
+    integer port;
+    if (ref_slice(pa)!=s) $fatal(1,"wrong slice pa=%h s=%d",pa,s);
+    if (!busy[id] || seen[id] || expected[id].ctrl.pa!==pa || expected[id].kind!==kind)
+      $fatal(1,"unexpected L2 access %h id=%h kind=%d",pa,id,kind);
+    seen[id]=1;
+    port=2*id[12]+(id[11:10]==CID_T);
+    paths[4*port+s]=1;
+    if (phase==3) begin
+      if (id[9:2] != hazard_stage) $fatal(1,"same-line overtaking");
+      hazard_stage++;
+    end
+  endtask
+
+  task automatic step;
+    logic [5:0] fire;
+    integer c,s,arrival,returned;
+    gid_t id;
+    slice_req_t a;
+    slice_rsp_t b;
+    client_req_t x;
+    logic [3:0] stall;
+    logic [1:0] code;
+    tick++;
+    if (tick>12000) $fatal(1,"timeout phase=%0d in=%0d out=%0d",phase,accepted,completed);
+    rnd={rnd[30:0],rnd[31]^rnd[21]^rnd[1]^rnd[0]};
+    for (c=0;c<6;c++) begin
+      if (!v[c] && sent[c]<target[c]) begin
+        v[c]=1; req[c]=stimulus(c,sent[c]);
+      end
+      rr[c]=(phase!=2 || (rnd[c] || rnd[c+8]));
+    end
+    for (s=0;s<4;s++) begin
+      stall=(phase==2) ? rnd[4*s+:4] : 4'b0;
+      ret[s].arready=(!ret[s].rvalid || l2[s].rready) && !stall[0];
+      ret[s].awready=(!ret[s].bvalid || l2[s].bready) && !stall[1] && !got_aw[s];
+      ret[s].wready=(!ret[s].bvalid || l2[s].bready) && !stall[2] && !got_w[s];
+      ret[s].atom_ready=have_atom[s] && (!ret[s].atom_valid || l2[s].atom_ready)
+                       && !stall[3] && (phase!=3 || tick-phase_start>18);
+    end
+    #4;
+    fire=v & ready;
+    returned=0;
+    if (phase==5) begin
+      for (c=0;c<6;c++) begin
+        if (v[c] && !ready[c]) waiting[c]++; else waiting[c]=0;
+        if(waiting[c]>max_wait) max_wait=waiting[c];
+      end
+    end
+    if (hold_new && |ready) $fatal(1,"admission during drain");
+    for (c=0;c<6;c++) begin
+      if (fire[c]) begin
+        id=key(c,req[c].tag);
+        if (req[c].kind==PF) pf_in++;
+        else begin
+          if (busy[id]) $fatal(1,"source tag reused");
+          busy[id]=1;seen[id]=0;expected[id]=req[c];
+        end
+        sent[c]++;accepted++;
+      end
+      if (rsp_stall[c] && (!rv[c] || rsp[c]!==held[c])) $fatal(1,"unstable client response");
+      held[c]=rsp[c];rsp_stall[c]=rv[c] && !rr[c];
+      if (rv[c] && rr[c]) begin
+        id=key(c,rsp[c].tag);x=expected[id];
+        if (!busy[id] || !seen[id]) $fatal(1,"bad retirement %h at %d",id,tick);
+        busy[id]=0;completed++;returned++;
+        code=(phase==2 && id[4]) ? 2'b10 : 2'b00;
+        if (x.kind==AT) begin
+          if (rsp[c].kind!==AT_RSP || rsp[c].word_offset!==x.ctrl.pa[4:2] ||
+              rsp[c].status!==0 || rsp[c].data_valid!==x.ctrl.return_enable ||
+              rsp[c].did_write!==1 || rsp[c].cas_success!==(x.ctrl.atomic_op==11) ||
+              rsp[c].data[31:0] !== (x.ctrl.return_enable ? 32'h98761234 : 32'b0))
+            $fatal(1,"atomic response %h",id);
+        end else begin
+          if (rsp[c].status!=={1'b0,code}) $fatal(1,"status %h",id);
+          if (code!=0) saw_error++;
+          if (x.kind==WR && rsp[c].kind!==ACK) $fatal(1,"bad ACK");
+          if (x.kind==RD && (rsp[c].kind!==DATA ||
+              rsp[c].data!==pattern(id,x.ctrl.pa))) $fatal(1,"read data %h",id);
+        end
+      end
+    end
+    arrival=0;
+    for (s=0;s<4;s++) begin
+      a=l2[s];b=ret[s];
+      if (rd_stall[s] && (!a.arvalid || a.arid!==old[s].arid || a.araddr!==old[s].araddr))
+        $fatal(1,"unstable AR");
+      if (aw_stall[s] && (!a.awvalid || a.awid!==old[s].awid || a.awaddr!==old[s].awaddr))
+        $fatal(1,"unstable AW");
+      if (w_stall[s] && (!a.wvalid || a.wdata!==old[s].wdata || a.wstrb!==old[s].wstrb))
+        $fatal(1,"unstable W");
+      if (at_stall[s] && (!a.atom_valid || a.atom_req!==old[s].atom_req)) $fatal(1,"unstable AT");
+      rd_stall[s]=a.arvalid && !b.arready;
+      aw_stall[s]=a.awvalid && !b.awready;
+      w_stall[s]=a.wvalid && !b.wready;
+      at_stall[s]=a.atom_valid && !b.atom_ready;
+      old[s]=a;
+    end
+    old_ret=ret;
+    clk=1;
+    #1;
+    v=v & ~fire;
+    for (s=0;s<4;s++) begin
+      a=old[s]; b=old_ret[s];
+      if (b.rvalid && a.rready) begin
+        if (b.rid[11:10]==0) begin pf_out++;completed++;end
+        ret[s].rvalid=0;
+      end
+      if (b.bvalid && a.bready) ret[s].bvalid=0;
+      if (b.atom_valid && a.atom_ready) ret[s].atom_valid=0;
+      if (a.arvalid && b.arready) begin
+        id=a.arid;
+        if (a.arlen!=0 || a.arsize!=5 || a.arburst!=1) $fatal(1,"bad AR");
+        if (id[11:10]==0) begin
+          if (!a.aruser[2] || ref_slice(a.araddr)!=s) $fatal(1,"bad PF");
+        end else begin
+          check_route(s,id,a.araddr,RD);
+          if (a.aruser!=={1'b0,id[11:10],2'b00,1'b0,2'b10}) $fatal(1,"ARUSER");
+        end
+        ret[s].rvalid=1;ret[s].rlast=1;ret[s].rid=id;
+        ret[s].rdata=pattern(id,a.araddr);
+        ret[s].rresp=(phase==2 && id[4]) ? 2'b10 : 2'b00;
+      end
+      if (a.awvalid && b.awready) begin
+        if (!a.wvalid || !b.wready) aw_first++;
+        if (got_aw[s]) $fatal(1,"duplicate AW");
+        saved_aw[s]=a;got_aw[s]=1;
+      end
+      if (a.wvalid && b.wready) begin
+        if (!a.awvalid || !b.awready) w_first++;
+        if (got_w[s] || !a.wlast) $fatal(1,"duplicate W or no LAST");
+        saved_w[s]=a;got_w[s]=1;
+      end
+      if (got_aw[s] && got_w[s]) begin
+        id=saved_aw[s].awid;
+        check_route(s,id,saved_aw[s].awaddr,WR);
+        if (saved_w[s].wdata!==expected[id].data || saved_w[s].wstrb!==expected[id].mask ||
+            saved_aw[s].awlen!=0 || saved_aw[s].awsize!=5 || saved_aw[s].awburst!=1 ||
+            saved_aw[s].awuser!=={1'b0,id[11:10],2'b00,2'b10}) $fatal(1,"bad write %h",id);
+        got_aw[s]=0;got_w[s]=0;arrival++;
+        ret[s].bvalid=1;ret[s].bid=id;
+        ret[s].bresp=(phase==2 && id[4]) ? 2'b10 : 2'b00;
+      end
+      have_atom[s]=a.atom_valid && !b.atom_ready;
+      if (a.atom_valid && b.atom_ready) begin
+        id=a.atom_req[206:194];x=expected[id];
+        check_route(s,id,a.atom_req[193:154],AT);
+        if (a.atom_req[209:207]!==x.ctrl.pa[4:2] || a.atom_req[142:139]!==x.ctrl.atomic_op ||
+            a.atom_req[127:64]!=={32'b0,x.data[31:0]} || a.atom_req[63:0]!=={32'b0,x.data[63:32]} ||
+            a.atom_req[128]!==!x.ctrl.return_enable) $fatal(1,"bad E32");
+        num_at++;if (a.atom_req[128]) no_value++;
+        ret[s].atom_valid=1;
+        ret[s].atom_rsp={a.atom_req[209:194],3'b0,x.ctrl.return_enable,
+                         x.ctrl.return_enable ? 64'h98761234 : 64'b0,
+                         x.ctrl.atomic_op==11,1'b1};
+      end
+    end
+    if (phase==4) begin
+      read_run=(returned==4)?read_run+1:0;
+      if(read_run>read_peak) read_peak=read_run;
+    end
+    if (phase==1) begin
+      consecutive=(arrival==4)?consecutive+1:0;
+      if (consecutive>peak) peak=consecutive;
+    end
+    if (idle && (completed!=accepted)) $fatal(1,"false idle");
+    #5;clk=0;
+  endtask
+
+  initial begin
+    clk=0;rst_n=0;v=0;rr=0;req='0;ret='0;hold_new=0;
+    tick=0;accepted=0;completed=0;pf_in=0;pf_out=0;num_at=0;
+    aw_first=0;w_first=0;rnd=32'h1374c0de;paths=0;busy='0;seen='0;
+    got_aw=0;got_w=0;have_atom=0;rd_stall=0;aw_stall=0;w_stall=0;at_stall=0;
+    peak=0;consecutive=0;no_value=0;saw_error=0;hazard_stage=0;rsp_stall=0;
+    repeat(4) begin #5;clk=1;#5;clk=0;end
+    read_run=0;read_peak=0;max_wait=0;
+    rst_n=1;#5;clk=1;#5;clk=0;
+    for (phase=0;phase<6;phase++) begin
+      phase_start=tick;hold_new=0;
+      for (integer j=0;j<6;j++) begin
+        sent[j]=0;waiting[j]=0;
+        case(phase)
+          0: target[j]=16;
+          1: target[j]=(j%3==1)?0:48;
+          2: target[j]=192;
+          3: target[j]=(j==0)?4:0;
+          4: target[j]=(j%3==1)?0:64;
+          5: target[j]=48;
+        endcase
+      end
+      drained=0;
+      while (!drained) begin
+        step();
+        drained=1;
+        for(integer j=0;j<6;j++) if (sent[j]<target[j]) drained=0;
+      end
+      hold_new=1;
+      do step(); while(!idle);
+      if (phase==4 && read_peak!=64) $fatal(1,"read rate, peak=%0d",read_peak);
+      if (phase==5) begin
+        // While paused, offer a new L1D read and hold it stable until resume.
+        v[0]=1;req[0]=stimulus(0,49);repeat(3) step();
+        if(!idle || !v[0]) $fatal(1,"stop failed");
+        hold_new=0;step();
+        if(v[0]) $fatal(1,"resume failed");
+        hold_new=1;do step(); while(!idle);
+      end
+      if (|busy || completed!=accepted || pf_in!=pf_out || |got_aw || |got_w)
+        $fatal(1,"missing transaction");
+      if (phase==0 && paths!==16'hffff) $fatal(1,"missing route");
+      if (phase==1 && peak!=48) $fatal(1,"write rate, peak=%0d",peak);
+      $display("phase=%0d cycles=%0d accepted=%0d completed=%0d",phase,tick-phase_start,accepted,completed);
+    end
+    if (!aw_first || !w_first || !num_at || !no_value || !saw_error || !pf_out || hazard_stage!=4)
+      $fatal(1,"coverage");
+    $display("parallel_reads=%0d hotspot_max_input_wait=%0d",read_peak,max_wait);
+    $display("YANG_NOC_PASS routes=%h parallel_writes=%0d atomic=%0d discard=%0d pf=%0d errors=%0d",
+              paths,peak,num_at,no_value,pf_out,saw_error);
+    $finish;
+  end
+endmodule
+`default_nettype wire

@@ -1,0 +1,44 @@
+# FlooGen graph input. SAM windows are placeholders for graph construction ONLY.
+# generate.py rejects a changed topology and emits SRC one-hop indices, not this SAM.
+# sm*_di = L1D + L1I. MMU and PTW use independent links.
+name: yang_star
+description: "YANG star topology; GPU specialization selects slices using PA parity"
+network_type: axi
+routing:
+  route_algo: SRC
+  use_id_table: true
+protocols:
+  - {name: sm_axi, protocol: AXI4, data_width: 256, addr_width: 40, id_width: 13, user_width: 9}
+  - {name: l2_axi, protocol: AXI4, data_width: 256, addr_width: 40, id_width: 13, user_width: 9}
+endpoints:
+  - name: sm0_di
+    mgr_port_protocol: [sm_axi]
+  - name: sm0_tma
+    mgr_port_protocol: [sm_axi]
+  - name: sm1_di
+    mgr_port_protocol: [sm_axi]
+  - name: sm1_tma
+    mgr_port_protocol: [sm_axi]
+  - name: l2_s0
+    sbr_port_protocol: [l2_axi]
+    addr_range: {base: 0x0000000, size: 0x1000000}
+  - name: l2_s1
+    sbr_port_protocol: [l2_axi]
+    addr_range: {base: 0x1000000, size: 0x1000000}
+  - name: l2_s2
+    sbr_port_protocol: [l2_axi]
+    addr_range: {base: 0x2000000, size: 0x1000000}
+  - name: l2_s3
+    sbr_port_protocol: [l2_axi]
+    addr_range: {base: 0x3000000, size: 0x1000000}
+routers:
+  - name: center
+connections:
+  - {src: sm0_di, dst: center}
+  - {src: sm0_tma, dst: center}
+  - {src: sm1_di, dst: center}
+  - {src: sm1_tma, dst: center}
+  - {src: l2_s0, dst: center}
+  - {src: l2_s1, dst: center}
+  - {src: l2_s2, dst: center}
+  - {src: l2_s3, dst: center}
