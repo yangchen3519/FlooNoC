@@ -7,28 +7,91 @@ module tb_yang_noc;
   logic clk, rst_n, hold_new, idle;
   logic [5:0] v, rr;
   wire [5:0] ready, rv;
-  client_req_t [5:0] req;
-  wire client_rsp_t [5:0] rsp;
+  // Reference transactions use byte addresses independent of the DUT format.
+  typedef struct packed {
+    logic [9:0] tag;
+    logic [1:0] kind;
+    logic [39:0] pa;
+    logic [1:0] policy;
+    logic [2:0] evict;
+    logic [3:0] atomic_op;
+    logic return_enable;
+    logic [31:0] mask;
+    logic [255:0] data;
+  } txn_t;
+  // Test-only snapshots of the flat slice pins for the scoreboard.
+  typedef struct packed {
+    logic arvalid;
+    gid_t arid;
+    logic [39:0] araddr;
+    logic [7:0] arlen;
+    logic [2:0] arsize;
+    logic [1:0] arburst;
+    logic [7:0] aruser;
+    logic awvalid;
+    gid_t awid;
+    logic [39:0] awaddr;
+    logic [7:0] awlen;
+    logic [2:0] awsize;
+    logic [1:0] awburst;
+    logic [6:0] awuser;
+    logic wvalid;
+    logic [255:0] wdata;
+    logic [31:0] wstrb;
+    logic wlast;
+    logic rready;
+    logic bready;
+    logic atom_valid;
+    logic [209:0] atom_req;
+    logic atom_ready;
+  } slice_outputs_t;
+  typedef struct packed {
+    logic arready;
+    logic awready;
+    logic wready;
+    logic rvalid;
+    gid_t rid;
+    logic [255:0] rdata;
+    logic [1:0] rresp;
+    logic rlast;
+    logic bvalid;
+    gid_t bid;
+    logic [1:0] bresp;
+    logic atom_ready;
+    logic atom_valid;
+    logic [85:0] atom_rsp;
+  } slice_inputs_t;
+
+  txn_t [5:0] req;
+  wire l1d_rsp_t [5:0] rsp;
   // Check the flat contract independently of the DUT's packed declarations.
   wire [1:0][347:0] dreq;
   for (genvar s=0;s<2;s++) begin : g_data
     localparam int D=3*s;
-    assign dreq[s]={req[D].tag,req[D].kind,req[D].ctrl.pa[39:5],
-                    req[D].ctrl.policy,req[D].ctrl.evict,req[D].mask,
-                    req[D].ctrl.pa[4:2],req[D].ctrl.atomic_op,
-                    req[D].ctrl.return_enable,req[D].data};
+    assign dreq[s]={req[D].tag,req[D].kind,req[D].pa[39:5],
+                    req[D].policy,req[D].evict,req[D].mask,
+                    req[D].pa[4:2],req[D].atomic_op,
+                    req[D].return_enable,req[D].data};
   end
   wire [1:0][44:0] ireq;
   wire [1:0][266:0] irsp;
   for (genvar s=0;s<2;s++) begin : g_ifetch
     localparam int I=3*s+1;
-    assign ireq[s]={req[I].tag,req[I].ctrl.pa[39:5]};
+    assign ireq[s]={req[I].tag,req[I].pa[39:5]};
     // Retain every bit of the compact response in the shared scoreboard.
     assign rsp[I]={irsp[s][266:257],DATA,2'b00,irsp[s][256],3'b0,
                    !irsp[s][256],2'b00,irsp[s][255:0]};
   end
-  slice_req_t [3:0] l2;
-  slice_rsp_t [3:0] ret;
+  wire [1:0][339:0] treq;
+  wire [1:0][266:0] trsp;
+  for (genvar s=0;s<2;s++) begin : g_tma
+    localparam int T=3*s+2;
+    assign treq[s]={req[T].tag,req[T].kind,req[T].pa[39:5],
+                    req[T].policy,req[T].evict,req[T].mask,req[T].data};
+    assign rsp[T]={trsp[s][266:257],2'b00,2'b00,trsp[s][256],6'b0,trsp[s][255:0]};
+  end
+  wire slice_outputs_t [3:0] l2;
+  slice_inputs_t [3:0] ret;
   yang_noc dut (
     .clk(clk),.rst_n(rst_n),.i_hold_new(hold_new),.o_idle(idle),
     .i_l1d_req_valid({v[3],v[0]}),.o_l1d_req_ready({ready[3],ready[0]}),
@@ -40,10 +103,46 @@ module tb_yang_noc;
     .o_l1i_rsp_valid({rv[4],rv[1]}),.i_l1i_rsp_ready({rr[4],rr[1]}),
     .o_l1i_rsp(irsp),
     .i_tma_req_valid({v[5],v[2]}),.o_tma_req_ready({ready[5],ready[2]}),
-    .i_tma_req({req[5],req[2]}),
+    .i_tma_req(treq),
     .o_tma_rsp_valid({rv[5],rv[2]}),.i_tma_rsp_ready({rr[5],rr[2]}),
-    .o_tma_rsp({rsp[5],rsp[2]}),
-    .o_l2(l2),.i_l2(ret)
+    .o_tma_rsp(trsp),
+    .o_s_arvalid({l2[3].arvalid,l2[2].arvalid,l2[1].arvalid,l2[0].arvalid}),
+    .i_s_arready({ret[3].arready,ret[2].arready,ret[1].arready,ret[0].arready}),
+    .o_s_arid({l2[3].arid,l2[2].arid,l2[1].arid,l2[0].arid}),
+    .o_s_araddr({l2[3].araddr,l2[2].araddr,l2[1].araddr,l2[0].araddr}),
+    .o_s_arlen({l2[3].arlen,l2[2].arlen,l2[1].arlen,l2[0].arlen}),
+    .o_s_arsize({l2[3].arsize,l2[2].arsize,l2[1].arsize,l2[0].arsize}),
+    .o_s_arburst({l2[3].arburst,l2[2].arburst,l2[1].arburst,l2[0].arburst}),
+    .o_s_aruser({l2[3].aruser,l2[2].aruser,l2[1].aruser,l2[0].aruser}),
+    .i_s_rvalid({ret[3].rvalid,ret[2].rvalid,ret[1].rvalid,ret[0].rvalid}),
+    .o_s_rready({l2[3].rready,l2[2].rready,l2[1].rready,l2[0].rready}),
+    .i_s_rid({ret[3].rid,ret[2].rid,ret[1].rid,ret[0].rid}),
+    .i_s_rdata({ret[3].rdata,ret[2].rdata,ret[1].rdata,ret[0].rdata}),
+    .i_s_rresp({ret[3].rresp,ret[2].rresp,ret[1].rresp,ret[0].rresp}),
+    .i_s_rlast({ret[3].rlast,ret[2].rlast,ret[1].rlast,ret[0].rlast}),
+    .o_s_awvalid({l2[3].awvalid,l2[2].awvalid,l2[1].awvalid,l2[0].awvalid}),
+    .i_s_awready({ret[3].awready,ret[2].awready,ret[1].awready,ret[0].awready}),
+    .o_s_awid({l2[3].awid,l2[2].awid,l2[1].awid,l2[0].awid}),
+    .o_s_awaddr({l2[3].awaddr,l2[2].awaddr,l2[1].awaddr,l2[0].awaddr}),
+    .o_s_awlen({l2[3].awlen,l2[2].awlen,l2[1].awlen,l2[0].awlen}),
+    .o_s_awsize({l2[3].awsize,l2[2].awsize,l2[1].awsize,l2[0].awsize}),
+    .o_s_awburst({l2[3].awburst,l2[2].awburst,l2[1].awburst,l2[0].awburst}),
+    .o_s_awuser({l2[3].awuser,l2[2].awuser,l2[1].awuser,l2[0].awuser}),
+    .o_s_wvalid({l2[3].wvalid,l2[2].wvalid,l2[1].wvalid,l2[0].wvalid}),
+    .i_s_wready({ret[3].wready,ret[2].wready,ret[1].wready,ret[0].wready}),
+    .o_s_wdata({l2[3].wdata,l2[2].wdata,l2[1].wdata,l2[0].wdata}),
+    .o_s_wstrb({l2[3].wstrb,l2[2].wstrb,l2[1].wstrb,l2[0].wstrb}),
+    .o_s_wlast({l2[3].wlast,l2[2].wlast,l2[1].wlast,l2[0].wlast}),
+    .i_s_bvalid({ret[3].bvalid,ret[2].bvalid,ret[1].bvalid,ret[0].bvalid}),
+    .o_s_bready({l2[3].bready,l2[2].bready,l2[1].bready,l2[0].bready}),
+    .i_s_bid({ret[3].bid,ret[2].bid,ret[1].bid,ret[0].bid}),
+    .i_s_bresp({ret[3].bresp,ret[2].bresp,ret[1].bresp,ret[0].bresp}),
+    .o_s_atom_req_valid({l2[3].atom_valid,l2[2].atom_valid,l2[1].atom_valid,l2[0].atom_valid}),
+    .i_s_atom_req_ready({ret[3].atom_ready,ret[2].atom_ready,ret[1].atom_ready,ret[0].atom_ready}),
+    .o_s_atom_req({l2[3].atom_req,l2[2].atom_req,l2[1].atom_req,l2[0].atom_req}),
+    .i_s_atom_rsp_valid({ret[3].atom_valid,ret[2].atom_valid,ret[1].atom_valid,ret[0].atom_valid}),
+    .o_s_atom_rsp_ready({l2[3].atom_ready,l2[2].atom_ready,l2[1].atom_ready,l2[0].atom_ready}),
+    .i_s_atom_rsp({ret[3].atom_rsp,ret[2].atom_rsp,ret[1].atom_rsp,ret[0].atom_rsp})
   );
 
   integer tick, accepted, completed, pf_in, pf_out, num_at, aw_first, w_first;
@@ -52,16 +151,18 @@ module tb_yang_noc;
   logic [31:0] rnd;
   logic [15:0] paths;
   logic [5:0] rsp_stall;
-  client_rsp_t [5:0] held;
+  l1d_rsp_t [5:0] held;
   logic [8191:0] busy, seen;
-  client_req_t expected [0:8191];
+  txn_t expected [0:8191];
   logic [3:0] got_aw, got_w, have_atom;
-  slice_req_t [3:0] old, saved_aw, saved_w;
-  slice_rsp_t [3:0] old_ret;
+  slice_outputs_t [3:0] old, saved_aw, saved_w;
+  slice_inputs_t [3:0] old_ret;
   logic [3:0] rd_stall, aw_stall, w_stall, at_stall;
   integer saw_error, no_value, read_run, read_peak, max_wait;
   integer waiting[0:5];
   integer hazard_stage;
+  integer tma_ok, tma_err, descriptors;
+  logic [1:0] tma_rx_stall;
   integer ifetch_run, ifetch_peak, ifetch_ok, ifetch_err;
   logic [1:0] ifetch_tx_stall, ifetch_rx_stall, di_together, ifetch_reordered;
   logic [1:0][31:0] mask_seen;
@@ -96,21 +197,21 @@ module tb_yang_noc;
   function automatic logic [255:0] pattern(input gid_t id, input logic [39:0] pa);
     return {4{11'h523,id,pa}};
   endfunction
-  function automatic client_req_t stimulus(input integer c, input integer i);
-    client_req_t x;
+  function automatic txn_t stimulus(input integer c, input integer i);
+    txn_t x;
     integer port, d;
     x='0;
     port=(c/3)*2+(c%3==2 ? 1:0);
     d=(port+i/4)%4;
     x.kind=RD;
-    x.ctrl.pa=(d<<7) | ((i%4)<<5);
-    x.ctrl.evict=1; x.ctrl.size=5;
+    x.pa=(d<<7) | ((i%4)<<5);
+    x.evict=1;
     if (phase==1 || phase==4 || phase==6) begin
       x.kind=phase==1 ? WR : RD;
-      x.ctrl.pa=(port<<7) | ((i%4)<<5);
+      x.pa=(port<<7) | ((i%4)<<5);
     end
     if (phase==2) begin
-      x.ctrl.pa=(40'hc9327_89a20 * (i+1) + c*32);
+      x.pa=(40'hc9327_89a20 * (i+1) + c*32);
       if (c%3!=1) begin
         case ((i+c)%8)
           0,4: x.kind=WR;
@@ -120,35 +221,34 @@ module tb_yang_noc;
         endcase
       end
     end
-    if (phase==5) x.ctrl.pa=40'h1234567800 | ((i%4)<<5);
-    if (phase==7) x.ctrl.pa=40'hffffffff80 | ((i%4)<<5);
-    if (phase==8) x.ctrl.pa=40'(port+i)<<7;
+    if (phase==5) x.pa=40'h1234567800 | ((i%4)<<5);
+    if (phase==7) x.pa=40'hffffffff80 | ((i%4)<<5);
+    if (phase==8) x.pa=40'(port+i)<<7;
     if (phase==9) begin
       x.kind=AT;
-      x.ctrl.pa=40'hffffffffe0 - (40'(i)<<5);
+      x.pa=40'hffffffffe0 - (40'(i)<<5);
     end
     if (phase==10) begin
       x.kind=i[0] ? WR : RD;
-      x.ctrl.pa=40'h8000000000 | (40'(i)<<5);
-      x.ctrl.policy={1'b0,i[1]};
-      x.ctrl.evict=3'((i/4)%6);
+      x.pa=40'h8000000000 | (40'(i)<<5);
+      x.policy={1'b0,i[1]};
+      x.evict=3'((i/4)%6);
     end
     if (phase==3) begin
-      x.ctrl.pa=40'h4000;
+      x.pa=40'h4000;
       x.kind=(i==0 || i==2) ? AT : (i==1 ? WR : RD);
     end
     if (x.kind==AT) begin
-      x.ctrl.pa[4:2]=i%8;
-      x.ctrl.atomic_op=(i%8==3) ? 11 : 0;
-      x.ctrl.sem=0; x.ctrl.scope=3; x.ctrl.size=2;
-      x.ctrl.return_enable=(i%8!=5);
+      x.pa[4:2]=i%8;
+      x.atomic_op=(i%8==3) ? 11 : 0;
+      x.return_enable=(i%8!=5);
       if (phase==9) begin
-        x.ctrl.atomic_op=4'(i/16 + (i>=80 ? 2 : 0));
-        x.ctrl.return_enable=i[3];
+        x.atomic_op=4'(i/16 + (i>=80 ? 2 : 0));
+        x.return_enable=i[3];
       end
     end
-    if (x.kind==PF) x.ctrl.evict=0;
-    x.tag = (c%3==0) ? (i*4+(x.kind==RD ? x.ctrl.pa[6:5] : 0)) :
+    if (x.kind==PF) x.evict=0;
+    x.tag = (c%3==0) ? (i*4+(x.kind==RD ? x.pa[6:5] : 0)) :
             ((c%3==2 && x.kind==WR) ? i+416 : i);
     if (phase==6) x.tag=960+i;
     if (phase==7) x.tag=1023-i;
@@ -158,16 +258,32 @@ module tb_yang_noc;
     if (c%3==0) begin
       if (x.kind!=WR) x.mask='0;
       if (x.kind==RD || x.kind==PF) x.data='0;
-      if (x.kind==PF) x.ctrl.evict=1;
+      if (x.kind==PF) x.evict=1;
       if (x.kind==AT) begin
         x.data[255:64]='0;
-        if (x.ctrl.atomic_op!=11) x.data[63:32]='0;
+        if (x.atomic_op!=11) x.data[63:32]='0;
       end
       if (phase==9) x.tag=10'((96+i)*4);
       if (phase==10) begin
         x.tag[9:2]=8'(192+i);
         if (x.kind==WR) x.mask=32'b1 << (i/2);
       end
+    end
+    if (c%3==2) begin
+      if (phase==11) begin
+        x.policy=0;
+        case (i%4)
+          0: begin x.kind=RD; x.tag=832+i/4; end
+          1: begin x.kind=WR; x.tag=831-i/4; x.policy=1; end
+          2: begin x.kind=RD; x.tag=415-i/4; x.policy=1; end
+          3: begin x.kind=PF; x.tag=0; end
+        endcase
+      end
+      if (phase==12) begin
+        x.kind=TMA_REDUCE; x.tag=1023-i;
+      end
+      if (x.kind==RD || x.kind==PF) begin x.mask='0; x.data='0; end
+      if (x.kind==TMA_REDUCE) x.mask=32'h0000_00ff;
     end
     return x;
   endfunction
@@ -176,7 +292,7 @@ module tb_yang_noc;
                              input logic [1:0] kind);
     integer port;
     if (ref_slice(pa)!=s) $fatal(1,"wrong slice pa=%h s=%d",pa,s);
-    if (!busy[id] || seen[id] || expected[id].ctrl.pa!==pa || expected[id].kind!==kind)
+    if (!busy[id] || seen[id] || expected[id].pa!==pa || expected[id].kind!==kind)
       $fatal(1,"unexpected L2 access %h id=%h kind=%d",pa,id,kind);
     seen[id]=1;
     port=2*id[12]+(id[11:10]==CID_T);
@@ -191,9 +307,9 @@ module tb_yang_noc;
     logic [5:0] fire;
     integer c,s,arrival,returned;
     gid_t id;
-    slice_req_t a;
-    slice_rsp_t b;
-    client_req_t x;
+    slice_outputs_t a;
+    slice_inputs_t b;
+    txn_t x;
     logic [3:0] stall;
     logic [1:0] code;
     tick++;
@@ -204,6 +320,7 @@ module tb_yang_noc;
         v[c]=1; req[c]=stimulus(c,sent[c]);
       end
       rr[c]=(phase!=2 || (rnd[c] || rnd[c+8]));
+      if (phase==11 && c%3==2) rr[c]=(tick-phase_start>18);
     end
     for (s=0;s<4;s++) begin
       stall=(phase==2) ? rnd[4*s+:4] : 4'b0;
@@ -221,6 +338,7 @@ module tb_yang_noc;
       if (v[3*sm+1] && !ready[3*sm+1]) ifetch_tx_stall[sm]=1;
       if (rv[3*sm+1] && !rr[3*sm+1]) ifetch_rx_stall[sm]=1;
       if (fire[3*sm] && fire[3*sm+1]) di_together[sm]=1;
+      if (rv[3*sm+2] && !rr[3*sm+2]) tma_rx_stall[sm]=1;
     end
     returned=0;
     if (phase==5) begin
@@ -244,30 +362,37 @@ module tb_yang_noc;
       held[c]=rsp[c];rsp_stall[c]=rv[c] && !rr[c];
       if (rv[c] && rr[c]) begin
         id=key(c,rsp[c].tag);x=expected[id];
-        if (!busy[id] || !seen[id]) $fatal(1,"bad retirement %h at %d",id,tick);
+        if (!busy[id] || !seen[id])
+          $fatal(1,"bad retirement %h at %d",id,tick);
         busy[id]=0;completed++;returned++;
         code=(phase==2 && id[4]) ? 2'b10 : 2'b00;
         if (c%3==1) begin
-          if (phase==7) code=x.ctrl.pa[6:5];
+          if (phase==7) code=x.pa[6:5];
           if (phase==8 && id[9:0]==1 && busy[key(c,10'd0)])
             ifetch_reordered[c/3]=1;
           if (irsp[c/3][256] !== (code!=0)) $fatal(1,"L1I error flag %h",id);
           if (code==0) begin
-            if (irsp[c/3][255:0]!==pattern(id,x.ctrl.pa)) $fatal(1,"L1I data %h",id);
+            if (irsp[c/3][255:0]!==pattern(id,x.pa)) $fatal(1,"L1I data %h",id);
             ifetch_ok++;
           end else ifetch_err++;
+        end else if (c%3==2) begin
+          if (trsp[c/3][256] !== (code!=0)) $fatal(1,"TMA status id=%h",id);
+          if (code!=0) tma_err++; else tma_ok++;
+          if (x.kind==RD && code==0 && trsp[c/3][255:0]!==pattern(id,x.pa))
+            $fatal(1,"TMA data id=%h",id);
+          if (id[9:0]>=832) descriptors++;
         end else if (x.kind==AT) begin
-          if (rsp[c].kind!==AT_RSP || rsp[c].word_offset!==x.ctrl.pa[4:2] ||
-              rsp[c].status!==0 || rsp[c].data_valid!==x.ctrl.return_enable ||
-              rsp[c].did_write!==1 || rsp[c].cas_success!==(x.ctrl.atomic_op==11) ||
-              rsp[c].data[31:0] !== (x.ctrl.return_enable ? 32'h98761234 : 32'b0))
+          if (rsp[c].kind!==AT_RSP || rsp[c].word_offset!==x.pa[4:2] ||
+              rsp[c].status!==0 || rsp[c].data_valid!==x.return_enable ||
+              rsp[c].did_write!==1 || rsp[c].cas_success!==(x.atomic_op==11) ||
+              rsp[c].data[31:0] !== (x.return_enable ? 32'h98761234 : 32'b0))
             $fatal(1,"atomic response %h",id);
         end else begin
           if (rsp[c].status!=={1'b0,code}) $fatal(1,"status %h",id);
           if (code!=0) saw_error++;
           if (x.kind==WR && rsp[c].kind!==ACK) $fatal(1,"bad ACK");
           if (x.kind==RD && (rsp[c].kind!==DATA ||
-              rsp[c].data!==pattern(id,x.ctrl.pa))) $fatal(1,"read data %h",id);
+              rsp[c].data!==pattern(id,x.pa))) $fatal(1,"read data %h",id);
         end
       end
     end
@@ -308,7 +433,7 @@ module tb_yang_noc;
         end else begin
           check_route(s,id,a.araddr,RD);
           x=expected[id];
-          if (a.aruser!=={1'b0,id[11:10],x.ctrl.policy,1'b0,ref_hint(x.ctrl.evict)})
+          if (a.aruser!=={1'b0,id[11:10],x.policy,1'b0,ref_hint(x.evict)})
             $fatal(1,"ARUSER");
         end
         ret[s].rvalid=1;ret[s].rlast=1;ret[s].rid=id;
@@ -332,7 +457,7 @@ module tb_yang_noc;
         x=expected[id];
         if (saved_w[s].wdata!==x.data || saved_w[s].wstrb!==x.mask ||
             saved_aw[s].awlen!=0 || saved_aw[s].awsize!=5 || saved_aw[s].awburst!=1 ||
-            saved_aw[s].awuser!=={1'b0,id[11:10],x.ctrl.policy,ref_hint(x.ctrl.evict)})
+            saved_aw[s].awuser!=={1'b0,id[11:10],x.policy,ref_hint(x.evict)})
           $fatal(1,"bad write %h",id);
         if (phase==10) mask_seen[id[12]] |= saved_w[s].wstrb;
         got_aw[s]=0;got_w[s]=0;arrival++;
@@ -342,11 +467,12 @@ module tb_yang_noc;
       have_atom[s]=a.atom_valid && !b.atom_ready;
       if (a.atom_valid && b.atom_ready) begin
         id=a.atom_req[206:194];x=expected[id];
+        if (id[11:10]!=CID_D) $fatal(1,"non-L1D request reached E32");
         check_route(s,id,a.atom_req[193:154],AT);
-        if (a.atom_req[209:207]!==x.ctrl.pa[4:2] ||
-            a.atom_req[153:129]!=={11'b0,x.ctrl.atomic_op,3'd4,1'b0,3'd3,3'd1} ||
+        if (a.atom_req[209:207]!==x.pa[4:2] ||
+            a.atom_req[153:129]!=={11'b0,x.atomic_op,3'd4,1'b0,3'd3,3'd1} ||
             a.atom_req[127:64]!=={32'b0,x.data[31:0]} || a.atom_req[63:0]!=={32'b0,x.data[63:32]} ||
-            a.atom_req[128]!==!x.ctrl.return_enable) $fatal(1,"bad E32");
+            a.atom_req[128]!==!x.return_enable) $fatal(1,"bad E32");
         if (phase==9) begin
           integer op_idx;
           op_idx=int'(a.atom_req[142:139]);
@@ -355,9 +481,9 @@ module tb_yang_noc;
         end
         num_at++;if (a.atom_req[128]) no_value++;
         ret[s].atom_valid=1;
-        ret[s].atom_rsp={a.atom_req[209:194],3'b0,x.ctrl.return_enable,
-                         x.ctrl.return_enable ? 64'h98761234 : 64'b0,
-                         x.ctrl.atomic_op==11,1'b1};
+        ret[s].atom_rsp={a.atom_req[209:194],3'b0,x.return_enable,
+                         x.return_enable ? 64'h98761234 : 64'b0,
+                         x.atomic_op==11,1'b1};
       end
     end
     if (phase==4) begin
@@ -388,7 +514,8 @@ module tb_yang_noc;
     ifetch_run=0;ifetch_peak=0;ifetch_ok=0;ifetch_err=0;
     ifetch_tx_stall=0;ifetch_rx_stall=0;di_together=0;ifetch_reordered=0;
     mask_seen='0;e32_seen='0;
-    for (phase=0;phase<11;phase++) begin
+    tma_ok=0;tma_err=0;descriptors=0;tma_rx_stall='0;
+    for (phase=0;phase<12;phase++) begin
       phase_start=tick;hold_new=0;
       for (integer j=0;j<6;j++) begin
         sent[j]=0;waiting[j]=0;
@@ -404,6 +531,7 @@ module tb_yang_noc;
           8: target[j]=(j%3==1)?2:0;  // require tag 1 before tag 0 on each SM
           9: target[j]=(j%3==0)?160:0; // 10 E32 ops x 8 offsets x return/discard
          10: target[j]=(j%3==0)?64:0;  // each WSTRB bit, policy and hint
+         11: target[j]=(j%3==2)?16:0;  // descriptor, write, read, posted prefetch
         endcase
       end
       drained=0;
@@ -437,6 +565,21 @@ module tb_yang_noc;
         !(&ifetch_tx_stall) || !(&ifetch_rx_stall) || !(&di_together)) $fatal(1,"L1I coverage");
     if (mask_seen!=='1 || e32_seen!=='1) $fatal(1,"missing L1D mask or E32 combinations");
     $display("L1D both SMs: 32 byte enables and 160 E32 combinations per SM");
+    if (!tma_ok || !tma_err || descriptors!=8 || !(&tma_rx_stall))
+      $fatal(1,"TMA coverage");
+    // Present unsupported Reduce on both ports after drain and keep the
+    // transactions asserted until the test ends. No take or fake response.
+    hold_new=0;
+    req[2]=stimulus(2,0);req[5]=stimulus(5,187);
+    v[2]=1;v[5]=1;
+    repeat(16) begin
+      step();
+      if (!v[2] || !v[5] || rv!='0 || !idle) $fatal(1,"Reduce admitted or acknowledged");
+      for (int k=0;k<4;k++)
+        if (l2[k].arvalid || l2[k].awvalid || l2[k].wvalid || l2[k].atom_valid)
+          $fatal(1,"Reduce leaked to a slice");
+    end
+    $display("TMA ok=%0d errors=%0d descriptors=%0d reduce_blocked=2",tma_ok,tma_err,descriptors);
     $display("parallel_reads=%0d hotspot_max_input_wait=%0d",read_peak,max_wait);
     $display("YANG_NOC_PASS routes=%h parallel_writes=%0d atomic=%0d discard=%0d pf=%0d errors=%0d",
               paths,peak,num_at,no_value,pf_out,saw_error);

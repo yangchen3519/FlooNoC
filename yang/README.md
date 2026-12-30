@@ -73,15 +73,15 @@ design file list. Include `hw/include`, `common_cells/include`, and
   |---|---|---|---|
   | 0, 3 | `i_l1d_req` | `o_l1d_rsp` | 348 / 277 |
   | 1, 4 | `i_l1i_req` | `o_l1i_rsp` | 45 / 267 |
-  | 2, 5 | `i_tma_req` | `o_tma_rsp` | 364 / 277 |
+  | 2, 5 | `i_tma_req` | `o_tma_rsp` | 340 / 267 |
 
   Each group has `i_*_req_valid`, `o_*_req_ready`, `o_*_rsp_valid` and
-  `i_*_rsp_ready`. L1D uses `l1d_req_t` and TMA uses `client_req_t`.
-  Both return `client_rsp_t` in this RTL.
-  The separate compact TMA/Reduce proposal is outside this implementation.
+  `i_*_rsp_ready`. The SM NI stores each client's native request and
+  response type in its own queues. The request router sees only one
+  common sector format.
 * L1D presents one 348-bit request per transfer. The two SMs occupy
-  [347:0] and [695:348]. The NI buffers this exact format before restoring
-  the physical byte address, hashing it and building the 384-bit flit.
+  [347:0] and [695:348]. The NI buffers this exact format, hashes
+  sector_addr[34:2] and emits a 384-bit flit into the shared DI arbiter.
 
   | L1D bits | Field | Meaning |
   |---|---|---|
@@ -96,23 +96,36 @@ design file list. Include `hw/include`, `common_cells/include`, and
   | [256] | `return_enable` | AT old-value request, zero otherwise |
   | [255:0] | `data` | WR data or E32 operands, zero for RD and PF2 |
 
-  The NI appends five address zeros for sectors and appends
-  `{word_offset, 2'b00}` for E32. It derives size, scope and semantics from
-  the operation. A producer using the old 364-bit format must explicitly
-  repack its fields. Truncation would corrupt the address, mask and tag.
+  The physical sector number travels to the slice without the byte offset.
+  Each slice NI drives `{sector_addr, 5'b0}` on AXI and
+  `{sector_addr, word_offset, 2'b00}` on E32. Size and scope are fixed by
+  the selected endpoint. The L1D response FIFO stores `l1d_rsp_t` directly.
 * L1I submits four independent reads per 128 B line. Check the entire PA40
   range and DEFAULT policy before issuing. Each `l1i_req_t` carries the
   physical read tag [44:35] and PA[39:5] in [34:0]. The 45-bit request
   FIFO feeds the hash and packer at its head. The DI arbiter sees the
-  usual RD flit with size 5, policy 0, EN (evict 1), and zero mask/data.
+  usual RD flit with policy 0, EN (evict 1), and zero mask/data.
   Each `l1i_rsp_t` carries the original tag [266:257], error [256], and
   sector data [255:0]. Consume the response even on error and discard
   invalid data. A nonzero status, a missing data-valid flag, or a non-DATA
   reply indicates an error. L1I reassembles sectors by tag. Its independent
   267-bit response FIFO shares DI link bandwidth with L1D.
-* A 32 B memory request uses a full aligned PA40, size=5 (log2 bytes), and
-  one sector per handshake on the fabric.
-  Descriptor reads use the TMA tag. Send only authorized operations. The source
+* TMA has a 340-bit request FIFO and a 267-bit return FIFO. The request
+  fields are tag [339:330], kind [329:328], sector_addr [327:293],
+  policy [292:291], evict [290:288], control [287:256] and data [255:0].
+  Writes use the control word as a byte mask. Reads and prefetches set
+  [287:0] to zero. Reads use tags 0..415, writes 416..831 and descriptor
+  reads 832..835. The return carries tag [266:257], error [256] and
+  data [255:0]. Only successful reads have valid data. Writes wait for B.
+  A posted prefetch has no TMA response.
+* TMA kind 3 reserves tags 836..1023 for vector Reduce. The field layout
+  is defined by `reduce_ctrl_t`. Execution is outside this version.
+  Producers must leave Reduce disabled. While a Reduce is offered the NI
+  holds ready low, makes no L2 access and generates no response. This
+  prevents confusion with L1D kind 3 (scalar E32). Issuing Reduce would
+  stall the TMA request stream.
+* Ordinary transfers carry one 32 B sector per handshake. Send only
+  authorized operations. The source
   enforces program dependencies and must keep each non-posted tag unique
   through the final client handshake. Distinct IDs may return out of order.
   Clients must eventually accept responses to non-posted work without
@@ -123,21 +136,22 @@ design file list. Include `hw/include`, `common_cells/include`, and
   Client 0 is reserved for prefetch replies, consumed at the slice. Each
   posted PF requires the physical L2 prefetch R response for drain accounting.
 * The two hash parity masks on PA[39:7] are 0x145111 and 0x2228a2.
-  Normal L2 connections are independent single-beat AXI4 subsets with
+  The 37 named `o_s_*` and `i_s_*` ports connect directly to the four
+  slice NIs. Index 0 occupies the low bits, including each 210-bit E32
+  request and 86-bit E32 response. Normal L2 connections use single-beat
+  AXI4 subsets with
   **13-bit echoed IDs**, ARUSER[7:0] and AWUSER[6:0]. The old 8-bit ID or
   single-port native wrapper requires integration changes. No AXI ID truncation
   or per-ID ROB is used. W and AW can stall independently. The source must
   supply real cache attributes. LU/NA defaults of FIRST/UNCHANGED are provisional
   replacement-hint mappings, configurable via HINT_LU and HINT_NA. NA has no
   lossless no-allocation encoding on this two-bit interface.
-* DI atomics use E32 (4-byte object PA, size=2, scope=3, sem=0, policy=0,
+* DI atomics use the fixed E32 profile (4-byte object, scope=3, sem=0, policy=0,
   evict=1, op 0..4 or 7..11). The operands in data[31:0] and data[63:32]
   are new value/operand and compare. The E32 endpoint must echo the full
   opaque 16-bit key {word_offset, global_id}. Its physical size field is 4.
   Even discard returns exactly one terminal response. The client receives
-  old value in low 32 bits and a separate word offset. An L1 AXI-facing
-  wrapper must place it at that offset and restore RUSER. No TMA Reduce
-  conversion is performed.
+  old value in the low 32 bits and a separate word offset.
 * `i_hold_new` pauses new admission and allows all accepted traffic to
   finish. Wait for `o_idle` while holding the stop for coordinated drain.
   It accounts for all endpoints through normal/atomic client handshakes
@@ -150,7 +164,7 @@ design file list. Include `hw/include`, `common_cells/include`, and
 |---|---|---|
 | Flit | 384 bits | 288 bits |
 | Common header | 32 bits | 32 bits |
-| Body | 64 control + 32 byte enables + 256 data | 256 data |
+| Body | 16 padding + 35 sector + 2 policy + 3 evict + 32 byte enables + 8 E32 + 256 data | 256 data |
 | Kind | RD=0, WR=1, PF=2, AT=3 | DATA=0, ACK=1, AT_RSP=2 |
 | aux[7:0] | zero | status[2:0], word offset[2:0], data valid, CAS success |
 
@@ -181,6 +195,8 @@ cross product of ten E32 opcodes, eight word offsets and both return modes.
 It checks the flat L1I bit layout, all four
 RRESP values on the highest PA40 line, independent stalls, simultaneous DI
 acceptance, full-rate instruction reads, and forced out-of-order replies
-across slices on both SMs. The test measures link throughput with ready
+across slices on both SMs. TMA checks cover descriptor tags, byte masks,
+R and B failures, return backpressure and disabled Reduce on both SMs.
+The test measures link throughput with ready
 sinks. It does not establish full GPU integration, AXI compliance for bursts,
 formal liveness, timing closure, or area.

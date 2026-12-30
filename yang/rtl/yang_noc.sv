@@ -19,7 +19,7 @@ module yang_noc #(
   input wire yang_noc_pkg::l1d_req_t [1:0] i_l1d_req,
   output logic [1:0] o_l1d_rsp_valid,
   input wire logic [1:0] i_l1d_rsp_ready,
-  output yang_noc_pkg::client_rsp_t [1:0] o_l1d_rsp,
+  output yang_noc_pkg::l1d_rsp_t [1:0] o_l1d_rsp,
   input wire logic [1:0] i_l1i_req_valid,
   output logic [1:0] o_l1i_req_ready,
   input wire yang_noc_pkg::l1i_req_t [1:0] i_l1i_req,
@@ -28,12 +28,47 @@ module yang_noc #(
   output yang_noc_pkg::l1i_rsp_t [1:0] o_l1i_rsp,
   input wire logic [1:0] i_tma_req_valid,
   output logic [1:0] o_tma_req_ready,
-  input wire yang_noc_pkg::client_req_t [1:0] i_tma_req,
+  input wire yang_noc_pkg::tma_req_t [1:0] i_tma_req,
   output logic [1:0] o_tma_rsp_valid,
   input wire logic [1:0] i_tma_rsp_ready,
-  output yang_noc_pkg::client_rsp_t [1:0] o_tma_rsp,
-  output yang_noc_pkg::slice_req_t [3:0] o_l2,
-  input wire yang_noc_pkg::slice_rsp_t [3:0] i_l2
+  output yang_noc_pkg::tma_rsp_t [1:0] o_tma_rsp,
+  output logic     [3:0] o_s_arvalid,
+  input wire logic [3:0] i_s_arready,
+  output logic     [3:0][12:0] o_s_arid,
+  output logic     [3:0][39:0] o_s_araddr,
+  output logic     [3:0][7:0] o_s_arlen,
+  output logic     [3:0][2:0] o_s_arsize,
+  output logic     [3:0][1:0] o_s_arburst,
+  output logic     [3:0][7:0] o_s_aruser,
+  input wire logic [3:0] i_s_rvalid,
+  output logic     [3:0] o_s_rready,
+  input wire logic [3:0][12:0] i_s_rid,
+  input wire logic [3:0][255:0] i_s_rdata,
+  input wire logic [3:0][1:0] i_s_rresp,
+  input wire logic [3:0] i_s_rlast,
+  output logic     [3:0] o_s_awvalid,
+  input wire logic [3:0] i_s_awready,
+  output logic     [3:0][12:0] o_s_awid,
+  output logic     [3:0][39:0] o_s_awaddr,
+  output logic     [3:0][7:0] o_s_awlen,
+  output logic     [3:0][2:0] o_s_awsize,
+  output logic     [3:0][1:0] o_s_awburst,
+  output logic     [3:0][6:0] o_s_awuser,
+  output logic     [3:0] o_s_wvalid,
+  input wire logic [3:0] i_s_wready,
+  output logic     [3:0][255:0] o_s_wdata,
+  output logic     [3:0][31:0] o_s_wstrb,
+  output logic     [3:0] o_s_wlast,
+  input wire logic [3:0] i_s_bvalid,
+  output logic     [3:0] o_s_bready,
+  input wire logic [3:0][12:0] i_s_bid,
+  input wire logic [3:0][1:0] i_s_bresp,
+  output logic     [3:0] o_s_atom_req_valid,
+  input wire logic [3:0] i_s_atom_req_ready,
+  output logic     [3:0][209:0] o_s_atom_req,
+  input wire logic [3:0] i_s_atom_rsp_valid,
+  output logic     [3:0] o_s_atom_rsp_ready,
+  input wire logic [3:0][85:0] i_s_atom_rsp
 );
   logic [5:0] enter, space, accepted, completed;
   logic [3:0] tx_v, tx_r, rx_v, rx_r;
@@ -49,23 +84,28 @@ module yang_noc #(
 
   for (genvar s=0; s<2; s++) begin : g_sm
     logic [2:0] req_ready, rsp_valid, rsp_ready;
-    yang_noc_pkg::client_rsp_t [1:0] payload_out;
     assign enter[3*s+:3] = {i_tma_req_valid[s], i_l1i_req_valid[s], i_l1d_req_valid[s]}
                            & {3{admit}};
     assign req_ready = space[3*s+:3] & {3{admit}};
     assign {o_tma_req_ready[s], o_l1i_req_ready[s], o_l1d_req_ready[s]} = req_ready;
     assign {o_tma_rsp_valid[s], o_l1i_rsp_valid[s], o_l1d_rsp_valid[s]} = rsp_valid;
     assign rsp_ready = {i_tma_rsp_ready[s], i_l1i_rsp_ready[s], i_l1d_rsp_ready[s]};
-    assign o_l1d_rsp[s] = payload_out[0];
-    assign o_tma_rsp[s] = payload_out[1];
     assign accepted[3*s+:3] = enter[3*s+:3] & space[3*s+:3];
     assign completed[3*s+:3] = rsp_valid & rsp_ready;
     yang_sm_ni #(.SM(s == 1),.CLIENT_DEPTH(CLIENT_DEPTH),.RETURN_DEPTH(RETURN_DEPTH)) u_sm (
       .clk(clk),.rst_n(fabric_rst_n),
-      .i_valid(enter[3*s+:3]),.o_ready(space[3*s+:3]),
-      .i_l1d_req(i_l1d_req[s]),.i_l1i_req(i_l1i_req[s]),.i_tma_req(i_tma_req[s]),
-      .o_valid(rsp_valid),.i_ready(rsp_ready),.o_payload(payload_out),
+      .i_l1d_req_valid(enter[3*s+0]), .o_l1d_req_ready(space[3*s+0]),
+      .i_l1d_req(i_l1d_req[s]),
+      .o_l1d_rsp_valid(rsp_valid[0]), .i_l1d_rsp_ready(rsp_ready[0]),
+      .o_l1d_rsp(o_l1d_rsp[s]),
+      .i_l1i_req_valid(enter[3*s+1]), .o_l1i_req_ready(space[3*s+1]),
+      .i_l1i_req(i_l1i_req[s]),
+      .o_l1i_rsp_valid(rsp_valid[1]), .i_l1i_rsp_ready(rsp_ready[1]),
       .o_l1i_rsp(o_l1i_rsp[s]),
+      .i_tma_req_valid(enter[3*s+2]), .o_tma_req_ready(space[3*s+2]),
+      .i_tma_req(i_tma_req[s]),
+      .o_tma_rsp_valid(rsp_valid[2]), .i_tma_rsp_ready(rsp_ready[2]),
+      .o_tma_rsp(o_tma_rsp[s]),
       .o_req_valid(tx_v[2*s+:2]),.i_req_ready(tx_r[2*s+:2]),.o_req(tx[2*s+:2]),
       .i_rsp_valid(rx_v[2*s+:2]),.o_rsp_ready(rx_r[2*s+:2]),.i_rsp(rx[2*s+:2])
     );
@@ -83,7 +123,44 @@ module yang_noc #(
       .clk(clk),.rst_n(fabric_rst_n),
       .i_req_valid(slice_q_v[j]),.o_req_ready(slice_q_r[j]),.i_req(slice_q[j]),
       .o_rsp_valid(slice_p_v[j]),.i_rsp_ready(slice_p_r[j]),.o_rsp(slice_p[j]),
-      .o_l2(o_l2[j]),.i_l2(i_l2[j]),.o_pf_retire(pf_retire[j])
+      .o_s_arvalid(o_s_arvalid[j]),
+      .i_s_arready(i_s_arready[j]),
+      .o_s_arid(o_s_arid[j]),
+      .o_s_araddr(o_s_araddr[j]),
+      .o_s_arlen(o_s_arlen[j]),
+      .o_s_arsize(o_s_arsize[j]),
+      .o_s_arburst(o_s_arburst[j]),
+      .o_s_aruser(o_s_aruser[j]),
+      .i_s_rvalid(i_s_rvalid[j]),
+      .o_s_rready(o_s_rready[j]),
+      .i_s_rid(i_s_rid[j]),
+      .i_s_rdata(i_s_rdata[j]),
+      .i_s_rresp(i_s_rresp[j]),
+      .i_s_rlast(i_s_rlast[j]),
+      .o_s_awvalid(o_s_awvalid[j]),
+      .i_s_awready(i_s_awready[j]),
+      .o_s_awid(o_s_awid[j]),
+      .o_s_awaddr(o_s_awaddr[j]),
+      .o_s_awlen(o_s_awlen[j]),
+      .o_s_awsize(o_s_awsize[j]),
+      .o_s_awburst(o_s_awburst[j]),
+      .o_s_awuser(o_s_awuser[j]),
+      .o_s_wvalid(o_s_wvalid[j]),
+      .i_s_wready(i_s_wready[j]),
+      .o_s_wdata(o_s_wdata[j]),
+      .o_s_wstrb(o_s_wstrb[j]),
+      .o_s_wlast(o_s_wlast[j]),
+      .i_s_bvalid(i_s_bvalid[j]),
+      .o_s_bready(o_s_bready[j]),
+      .i_s_bid(i_s_bid[j]),
+      .i_s_bresp(i_s_bresp[j]),
+      .o_s_atom_req_valid(o_s_atom_req_valid[j]),
+      .i_s_atom_req_ready(i_s_atom_req_ready[j]),
+      .o_s_atom_req(o_s_atom_req[j]),
+      .i_s_atom_rsp_valid(i_s_atom_rsp_valid[j]),
+      .o_s_atom_rsp_ready(o_s_atom_rsp_ready[j]),
+      .i_s_atom_rsp(i_s_atom_rsp[j]),
+      .o_pf_retire(pf_retire[j])
     );
   end
 
@@ -105,10 +182,12 @@ module yang_noc #(
   initial begin
     if ($bits(yang_noc_pkg::req_t) != 384 || $bits(yang_noc_pkg::rsp_t) != 288)
       $fatal(1,"Unexpected flit size");
-    if ($bits(yang_noc_pkg::l1d_req_t) != 348 || $bits(yang_noc_pkg::client_rsp_t) != 277)
+    if ($bits(yang_noc_pkg::l1d_req_t) != 348 || $bits(yang_noc_pkg::l1d_rsp_t) != 277)
       $fatal(1,"Unexpected L1D port width");
     if ($bits(yang_noc_pkg::l1i_req_t) != 45 || $bits(yang_noc_pkg::l1i_rsp_t) != 267)
       $fatal(1,"Unexpected L1I port width");
+    if ($bits(yang_noc_pkg::tma_req_t) != 340 || $bits(yang_noc_pkg::tma_rsp_t) != 267)
+      $fatal(1,"Unexpected TMA port width");
     if (CLIENT_DEPTH<2 || ROUTER_IN<2 || ROUTER_OUT<2 ||
         MEM_DEPTH<2 || RETURN_DEPTH<2 || ATOM_DEPTH<2) $fatal(1,"FIFO depth < 2");
   end
@@ -131,18 +210,21 @@ module yang_noc #(
           $fatal(1,"PF requires DEFAULT policy");
       end
       if (accepted[3*s+2]) begin
-        yang_noc_pkg::client_req_t t;
+        yang_noc_pkg::tma_req_t t;
         t = i_tma_req[s];
-        if (t.ctrl.policy == 3 || t.ctrl.evict >= 6)
-          $fatal(1,"Illegal TMA cache attributes");
-        if (t.kind == yang_noc_pkg::PF && t.ctrl.policy != 0)
-          $fatal(1,"PF requires DEFAULT policy");
-        if (t.kind == yang_noc_pkg::AT || t.ctrl.pa[4:0] != '0 || t.ctrl.size != 5)
-          $fatal(1,"Expected TMA sector request");
+        if (t.policy == 3 || t.evict >= 6) $fatal(1,"Illegal TMA cache attributes");
+        if (t.kind == yang_noc_pkg::PF && t.policy != 0) $fatal(1,"PF requires DEFAULT policy");
+        if ((t.kind == yang_noc_pkg::RD || t.kind == yang_noc_pkg::PF) &&
+            {t.control, t.data} != '0) $fatal(1,"Unexpected TMA read payload");
+        case (t.kind)
+          yang_noc_pkg::RD: if (t.tag > 415 && (t.tag < 832 || t.tag > 835))
+            $fatal(1,"TMA read tag");
+          yang_noc_pkg::WR: if (t.tag < 416 || t.tag > 831) $fatal(1,"TMA write tag");
+          yang_noc_pkg::TMA_REDUCE: $fatal(1,"TMA Reduce has no execution port");
+          default: ;  // PF has no client tag
+        endcase
       end
     end
-    for (int j=0; j<4; j++)
-      if (i_l2[j].rvalid && o_l2[j].rready && !i_l2[j].rlast) $fatal(1,"Burst response");
   end
 `endif
 endmodule
