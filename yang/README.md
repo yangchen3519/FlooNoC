@@ -62,12 +62,56 @@ design file list. Include `hw/include`, `common_cells/include`, and
   after a sampled release. Coordinate reset with all endpoints, with no
   surviving stale responses.
 * The SM boundary is **after translation, permissions and address validation**.
-  Each SM has three `client_req_t` inputs and three `client_rsp_t` outputs.
-  Indices 0 through 5 are D0, I0, T0, D1, I1, T1. This is a normalized
-  transport interface. Translation, PTW, warp splitting, register writeback,
-  fence execution, and L2 cache/ATU execution live outside this block.
+  Each client group has two lanes indexed by SM, with SM0 in the low bits.
+  The top now groups request, response and valid/ready signals by client.
+  Existing users of the six-wide client array must rewire the old slots
+  as shown below. The internal drain counter still uses D0, I0, T0, D1, I1, T1.
+  Translation, PTW, warp splitting, register writeback, fence execution,
+  and L2 cache/ATU execution live outside this block.
+
+  | Old slots | Request port | Response port | Payload bits per SM (req/rsp) |
+  |---|---|---|---|
+  | 0, 3 | `i_l1d_req` | `o_l1d_rsp` | 348 / 277 |
+  | 1, 4 | `i_l1i_req` | `o_l1i_rsp` | 45 / 267 |
+  | 2, 5 | `i_tma_req` | `o_tma_rsp` | 364 / 277 |
+
+  Each group has `i_*_req_valid`, `o_*_req_ready`, `o_*_rsp_valid` and
+  `i_*_rsp_ready`. L1D uses `l1d_req_t` and TMA uses `client_req_t`.
+  Both return `client_rsp_t` in this RTL.
+  The separate compact TMA/Reduce proposal is outside this implementation.
+* L1D presents one 348-bit request per transfer. The two SMs occupy
+  [347:0] and [695:348]. The NI buffers this exact format before restoring
+  the physical byte address, hashing it and building the 384-bit flit.
+
+  | L1D bits | Field | Meaning |
+  |---|---|---|
+  | [347:338] | `tag` | Original transaction and sector tag |
+  | [337:336] | `kind` | 0 RD, 1 WR, 2 PF2, 3 AT |
+  | [335:301] | `sector_addr` | PA[39:5] |
+  | [300:299] | `policy` | Physical cache policy |
+  | [298:296] | `evict` | Replacement hint |
+  | [295:264] | `byte_mask` | WR byte enables, zero otherwise |
+  | [263:261] | `word_offset` | AT PA[4:2], zero otherwise |
+  | [260:257] | `atomic_op` | E32 opcode, zero otherwise |
+  | [256] | `return_enable` | AT old-value request, zero otherwise |
+  | [255:0] | `data` | WR data or E32 operands, zero for RD and PF2 |
+
+  The NI appends five address zeros for sectors and appends
+  `{word_offset, 2'b00}` for E32. It derives size, scope and semantics from
+  the operation. A producer using the old 364-bit format must explicitly
+  repack its fields. Truncation would corrupt the address, mask and tag.
+* L1I submits four independent reads per 128 B line. Check the entire PA40
+  range and DEFAULT policy before issuing. Each `l1i_req_t` carries the
+  physical read tag [44:35] and PA[39:5] in [34:0]. The 45-bit request
+  FIFO feeds the hash and packer at its head. The DI arbiter sees the
+  usual RD flit with size 5, policy 0, EN (evict 1), and zero mask/data.
+  Each `l1i_rsp_t` carries the original tag [266:257], error [256], and
+  sector data [255:0]. Consume the response even on error and discard
+  invalid data. A nonzero status, a missing data-valid flag, or a non-DATA
+  reply indicates an error. L1I reassembles sectors by tag. Its independent
+  267-bit response FIFO shares DI link bandwidth with L1D.
 * A 32 B memory request uses a full aligned PA40, size=5 (log2 bytes), and
-  one sector per handshake. L1I issues four independent reads per 128 B line.
+  one sector per handshake on the fabric.
   Descriptor reads use the TMA tag. Send only authorized operations. The source
   enforces program dependencies and must keep each non-posted tag unique
   through the final client handshake. Distinct IDs may return out of order.
@@ -131,6 +175,12 @@ The self-checking test emulates L2 responses. It checks all 16 port pairs in
 both directions, an independently computed set/slice hash, four simultaneous
 read and write streams in separate phases, skewed AW/W, ID recovery, status,
 prefetch absorption, E32 old values and discard, same-line ordering, hotspot
-contention and drain/resume. The test measures link throughput with ready
+contention and drain/resume. On each flat L1D input it exercises every byte
+enable, the six replacement hints, default and uncached access, and the
+cross product of ten E32 opcodes, eight word offsets and both return modes.
+It checks the flat L1I bit layout, all four
+RRESP values on the highest PA40 line, independent stalls, simultaneous DI
+acceptance, full-rate instruction reads, and forced out-of-order replies
+across slices on both SMs. The test measures link throughput with ready
 sinks. It does not establish full GPU integration, AXI compliance for bursts,
 formal liveness, timing closure, or area.

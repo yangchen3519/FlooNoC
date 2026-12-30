@@ -1,6 +1,6 @@
 `default_nettype none
 package yang_noc_pkg;
-  // Client order at the top level: D0,I0,T0,D1,I1,T1. Node order: DI0,T0,DI1,T1.
+  // Client order for accounting: D0,I0,T0,D1,I1,T1. Node order: DI0,T0,DI1,T1.
   localparam logic [1:0] CID_PF = 2'd0, CID_D = 2'd1, CID_T = 2'd2, CID_I = 2'd3;
   localparam logic [1:0] RD = 2'd0, WR = 2'd1, PF = 2'd2, AT = 2'd3;
   localparam logic [1:0] DATA = 2'd0, ACK = 2'd1, AT_RSP = 2'd2;
@@ -36,8 +36,22 @@ package yang_noc_pkg;
     logic [255:0] data;
   } rsp_t;
 
-  // Translated, authorized sector transactions. E32 uses object PA,
-  // data[31:0]=operand/new, data[63:32]=compare.
+  // L1D wire format. Only WR uses byte_mask. Only AT uses the next
+  // three fields. Sector address is PA[39:5] for all four request kinds.
+  typedef struct packed {
+    logic [9:0]   tag;
+    logic [1:0]   kind;
+    logic [34:0]  sector_addr;
+    logic [1:0]   policy;
+    logic [2:0]   evict;
+    logic [31:0]  byte_mask;
+    logic [2:0]   word_offset;
+    logic [3:0]   atomic_op;
+    logic         return_enable;
+    logic [255:0] data;
+  } l1d_req_t;
+
+  // Expanded request for the fabric packer and the current TMA input.
   typedef struct packed {
     logic [9:0]   tag;
     logic [1:0]   kind;
@@ -55,6 +69,17 @@ package yang_noc_pkg;
     logic         did_write;
     logic [255:0] data;
   } client_rsp_t;
+
+  // Authorized instruction reads only. Keep the tag opaque through the NI.
+  typedef struct packed {
+    logic [9:0]   tag;
+    logic [34:0]  sector_addr;  // PA[39:5]
+  } l1i_req_t;
+  typedef struct packed {
+    logic [9:0]   tag;
+    logic         error;
+    logic [255:0] data;
+  } l1i_rsp_t;
 
   // One physical slice. AXI fields omitted by the slice profile are not driven.
   typedef struct packed {
@@ -141,6 +166,44 @@ package yang_noc_pkg;
     endcase
   endfunction
 
+  // The opcode selects the fixed sector or E32 profile. The two address
+  // forms have identical hash bits. pack_req gates the mask and data.
+  function automatic req_t pack_l1d_req(input l1d_req_t src, input logic sm);
+    client_req_t req;
+    req = '0;
+    req.tag = src.tag;
+    req.kind = src.kind;
+    req.ctrl.policy = src.policy;
+    req.ctrl.evict = src.evict;
+    req.mask = src.byte_mask;
+    req.data = src.data;
+    if (src.kind == AT) begin
+      req.ctrl.pa = {src.sector_addr, src.word_offset, 2'b00};
+      req.ctrl.size = 3'd2;
+      req.ctrl.scope = 3'd3;
+      req.ctrl.sem = 2'b00;
+      req.ctrl.atomic_op = src.atomic_op;
+      req.ctrl.return_enable = src.return_enable;
+    end else begin
+      req.ctrl.pa = {src.sector_addr, 5'b0};
+      req.ctrl.size = 3'd5;
+    end
+    return pack_req(req, CID_D, {sm, 1'b0});
+  endfunction
+
+  // Expand only at the L1I queue head. Use the same hash and GID as L1D.
+  function automatic req_t pack_l1i_req(input l1i_req_t src, input logic sm);
+    client_req_t rd;
+    rd = '0;
+    rd.tag = src.tag;
+    rd.kind = RD;
+    rd.ctrl.pa = {src.sector_addr, 5'b0};
+    rd.ctrl.policy = 2'b00;  // authorized DEFAULT executable memory
+    rd.ctrl.evict = 3'd1;    // EN
+    rd.ctrl.size = 3'd5;
+    return pack_req(rd, CID_I, {sm, 1'b0});
+  endfunction
+
   function automatic hdr_t response_header(input logic [1:0] slice_num,
       input gid_t gid, input logic [1:0] kind, input logic [7:0] aux);
     return {return_port(gid), 1'b1, slice_num, 1'b1, 3'b0, gid, kind, aux};
@@ -155,6 +218,15 @@ package yang_noc_pkg;
     unpack_rsp.cas_success = flit.hdr.aux[0];
     unpack_rsp.did_write = (flit.hdr.kind == AT_RSP) && flit.data[32];
     unpack_rsp.data = (flit.hdr.kind == AT_RSP) ? {224'b0,flit.data[31:0]} : flit.data;
+  endfunction
+
+  // Every completed read consumes a tag, including a failed read.
+  function automatic l1i_rsp_t unpack_l1i_rsp(input rsp_t flit);
+    client_rsp_t rsp;
+    rsp = unpack_rsp(flit);
+    unpack_l1i_rsp.tag = rsp.tag;
+    unpack_l1i_rsp.error = (rsp.status != 3'd0) || (rsp.kind != DATA) || !rsp.data_valid;
+    unpack_l1i_rsp.data = rsp.data;
   endfunction
 endpackage
 `default_nettype wire
