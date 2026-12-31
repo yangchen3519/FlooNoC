@@ -114,11 +114,12 @@ design file list. Include `hw/include`, `common_cells/include`, and
   fields are tag [339:330], kind [329:328], sector_addr [327:293],
   policy [292:291], evict [290:288], control [287:256] and data [255:0].
   Writes use the control word as a byte mask. Reads and prefetches set
-  [287:0] to zero. Reads use tags 0..415, writes 416..831 and descriptor
-  reads 832..835. The return carries tag [266:257], error [256] and
+  [287:0] to zero. TMA R6 uses 416 slots in each direction. Reads use
+  `0x000..0x19F`, writes `0x200..0x39F` and descriptor reads `0x3F0..0x3F3`.
+  The return carries tag [266:257], error [256] and
   data [255:0]. Only successful reads have valid data. Writes wait for B.
-  A posted prefetch has no TMA response.
-* TMA kind 3 reserves tags 836..1023 for vector Reduce. The field layout
+  A posted prefetch ignores the source tag and has no TMA response.
+* TMA kind 3 reserves tags `0x3E0..0x3EF` for vector Reduce. The field layout
   is defined by `reduce_ctrl_t`. Execution is outside this version.
   Producers must leave Reduce disabled. While a Reduce is offered the NI
   holds ready low, makes no L2 access and generates no response. This
@@ -195,7 +196,8 @@ cross product of ten E32 opcodes, eight word offsets and both return modes.
 It checks the flat L1I bit layout, all four
 RRESP values on the highest PA40 line, independent stalls, simultaneous DI
 acceptance, full-rate instruction reads, and forced out-of-order replies
-across slices on both SMs. TMA checks cover descriptor tags, byte masks,
+across slices on both SMs. The assertion test checks all 4096 TMA kind/tag
+pairs. The transport test covers all 836 returning tags per SM, byte masks,
 R and B failures, return backpressure and disabled Reduce on both SMs.
 The test measures link throughput with ready
 sinks. It does not establish full GPU integration, AXI compliance for bursts,

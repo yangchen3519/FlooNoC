@@ -163,6 +163,7 @@ module tb_yang_noc;
   integer hazard_stage;
   integer tma_ok, tma_err, descriptors;
   logic [1:0] tma_rx_stall;
+  bit [1023:0] tma_tag_seen [0:1];
   integer ifetch_run, ifetch_peak, ifetch_ok, ifetch_err;
   logic [1:0] ifetch_tx_stall, ifetch_rx_stall, di_together, ifetch_reordered;
   logic [1:0][31:0] mask_seen;
@@ -248,8 +249,7 @@ module tb_yang_noc;
       end
     end
     if (x.kind==PF) x.evict=0;
-    x.tag = (c%3==0) ? (i*4+(x.kind==RD ? x.pa[6:5] : 0)) :
-            ((c%3==2 && x.kind==WR) ? i+416 : i);
+    x.tag = (c%3==0) ? (i*4+(x.kind==RD ? x.pa[6:5] : 0)) : i;
     if (phase==6) x.tag=960+i;
     if (phase==7) x.tag=1023-i;
     x.data = {8{32'hb00c0000+32'(c*1024+i)}};
@@ -270,17 +270,23 @@ module tb_yang_noc;
       end
     end
     if (c%3==2) begin
+      // Mirror the producer's read/write slot encoding, independent of the DUT.
+      x.tag = (x.kind==PF) ? 10'b0 : {x.kind==WR,i[8:0]};
       if (phase==11) begin
         x.policy=0;
         case (i%4)
-          0: begin x.kind=RD; x.tag=832+i/4; end
-          1: begin x.kind=WR; x.tag=831-i/4; x.policy=1; end
-          2: begin x.kind=RD; x.tag=415-i/4; x.policy=1; end
+          0: begin x.kind=RD; x.tag={8'hfc,i[3:2]}; end
+          1: begin x.kind=WR; x.tag=10'h340+10'(i/4); x.policy=1; end
+          2: begin x.kind=RD; x.tag=10'h19f-10'(i/4); x.policy=1; end
           3: begin x.kind=PF; x.tag=0; end
         endcase
       end
       if (phase==12) begin
-        x.kind=TMA_REDUCE; x.tag=1023-i;
+        x.kind=i[0] ? WR : RD;
+        x.tag={i[0],i[9:1]};
+      end
+      if (phase==13) begin
+        x.kind=TMA_REDUCE; x.tag={6'h3e,i[3:0]};
       end
       if (x.kind==RD || x.kind==PF) begin x.mask='0; x.data='0; end
       if (x.kind==TMA_REDUCE) x.mask=32'h0000_00ff;
@@ -380,7 +386,8 @@ module tb_yang_noc;
           if (code!=0) tma_err++; else tma_ok++;
           if (x.kind==RD && code==0 && trsp[c/3][255:0]!==pattern(id,x.pa))
             $fatal(1,"TMA data id=%h",id);
-          if (id[9:0]>=832) descriptors++;
+          if (x.kind==RD && id[9:2]==8'hfc) descriptors++;
+          tma_tag_seen[c/3][id[9:0]]=1;
         end else if (x.kind==AT) begin
           if (rsp[c].kind!==AT_RSP || rsp[c].word_offset!==x.pa[4:2] ||
               rsp[c].status!==0 || rsp[c].data_valid!==x.return_enable ||
@@ -515,7 +522,18 @@ module tb_yang_noc;
     ifetch_tx_stall=0;ifetch_rx_stall=0;di_together=0;ifetch_reordered=0;
     mask_seen='0;e32_seen='0;
     tma_ok=0;tma_err=0;descriptors=0;tma_rx_stall='0;
-    for (phase=0;phase<12;phase++) begin
+    // Match the TMA slot decoder for all 4096 kind/tag pairs, including
+    // reserved gaps, wrong-kind uses and ignored prefetch tags.
+`ifndef SYNTHESIS
+    for (int t=0;t<1024;t++) begin
+      if (dut.tma_tag_valid(RD,t[9:0]) !== ((!t[9] && t[8:0]<416) || t[9:2]==8'hfc) ||
+          dut.tma_tag_valid(WR,t[9:0]) !== (t[9] && t[8:0]<416) ||
+          dut.tma_tag_valid(TMA_REDUCE,t[9:0]) !== (t[9:4]==6'h3e) ||
+          dut.tma_tag_valid(PF,t[9:0]) !== 1'b1)
+        $fatal(1,"TMA kind/tag contract %h",t[9:0]);
+    end
+`endif
+    for (phase=0;phase<13;phase++) begin
       phase_start=tick;hold_new=0;
       for (integer j=0;j<6;j++) begin
         sent[j]=0;waiting[j]=0;
@@ -532,6 +550,7 @@ module tb_yang_noc;
           9: target[j]=(j%3==0)?160:0; // 10 E32 ops x 8 offsets x return/discard
          10: target[j]=(j%3==0)?64:0;  // each WSTRB bit, policy and hint
          11: target[j]=(j%3==2)?16:0;  // descriptor, write, read, posted prefetch
+         12: target[j]=(j%3==2)?2*416:0; // all read and write slots per SM
         endcase
       end
       drained=0;
@@ -567,10 +586,15 @@ module tb_yang_noc;
     $display("L1D both SMs: 32 byte enables and 160 E32 combinations per SM");
     if (!tma_ok || !tma_err || descriptors!=8 || !(&tma_rx_stall))
       $fatal(1,"TMA coverage");
+    for (int sm=0;sm<2;sm++) begin
+      if (!(&tma_tag_seen[sm][10'h19f:10'h000]) || !(&tma_tag_seen[sm][10'h39f:10'h200]) ||
+          !(&tma_tag_seen[sm][10'h3f3:10'h3f0]) || $countones(tma_tag_seen[sm])!=836)
+        $fatal(1,"Incomplete TMA tag echo coverage SM%0d",sm);
+    end
     // Present unsupported Reduce on both ports after drain and keep the
     // transactions asserted until the test ends. No take or fake response.
     hold_new=0;
-    req[2]=stimulus(2,0);req[5]=stimulus(5,187);
+    req[2]=stimulus(2,0);req[5]=stimulus(5,15);
     v[2]=1;v[5]=1;
     repeat(16) begin
       step();
@@ -579,7 +603,7 @@ module tb_yang_noc;
         if (l2[k].arvalid || l2[k].awvalid || l2[k].wvalid || l2[k].atom_valid)
           $fatal(1,"Reduce leaked to a slice");
     end
-    $display("TMA ok=%0d errors=%0d descriptors=%0d reduce_blocked=2",tma_ok,tma_err,descriptors);
+    $display("TMA ok=%0d errors=%0d descriptors=%0d echoed_tags_per_sm=836 reduce_blocked=2",tma_ok,tma_err,descriptors);
     $display("parallel_reads=%0d hotspot_max_input_wait=%0d",read_peak,max_wait);
     $display("YANG_NOC_PASS routes=%h parallel_writes=%0d atomic=%0d discard=%0d pf=%0d errors=%0d",
               paths,peak,num_at,no_value,pf_out,saw_error);

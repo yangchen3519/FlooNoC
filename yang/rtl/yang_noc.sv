@@ -179,6 +179,19 @@ module yang_noc #(
   assign o_idle = fabric_rst_n && live_q == '0 && !(|accepted);
 
 `ifndef SYNTHESIS
+  // TMA R6 allocates 416 slots per direction. The gaps are not live tags.
+  // Tag partitioning is a source contract. The datapath echoes all ten bits.
+  function automatic logic tma_tag_valid(input logic [1:0] kind, input logic [9:0] tag);
+    case (kind)
+      yang_noc_pkg::RD: return (tag <= 10'h19f) ||
+                               (tag >= 10'h3f0 && tag <= 10'h3f3);
+      yang_noc_pkg::WR: return tag >= 10'h200 && tag <= 10'h39f;
+      yang_noc_pkg::PF: return 1'b1;  // posted, client tag ignored
+      yang_noc_pkg::TMA_REDUCE: return tag >= 10'h3e0 && tag <= 10'h3ef;
+      default: return 1'b0;
+    endcase
+  endfunction
+
   initial begin
     if ($bits(yang_noc_pkg::req_t) != 384 || $bits(yang_noc_pkg::rsp_t) != 288)
       $fatal(1,"Unexpected flit size");
@@ -209,6 +222,10 @@ module yang_noc #(
         if (d.kind == yang_noc_pkg::PF && d.policy != 0)
           $fatal(1,"PF requires DEFAULT policy");
       end
+      // Check the offer, since a reserved Reduce can never handshake here.
+      if (i_tma_req_valid[s] &&
+          tma_tag_valid(i_tma_req[s].kind, i_tma_req[s].tag) !== 1'b1)
+        $fatal(1,"Invalid TMA tag SM%0d kind=%b tag=%h",s,i_tma_req[s].kind,i_tma_req[s].tag);
       if (accepted[3*s+2]) begin
         yang_noc_pkg::tma_req_t t;
         t = i_tma_req[s];
@@ -216,13 +233,7 @@ module yang_noc #(
         if (t.kind == yang_noc_pkg::PF && t.policy != 0) $fatal(1,"PF requires DEFAULT policy");
         if ((t.kind == yang_noc_pkg::RD || t.kind == yang_noc_pkg::PF) &&
             {t.control, t.data} != '0) $fatal(1,"Unexpected TMA read payload");
-        case (t.kind)
-          yang_noc_pkg::RD: if (t.tag > 415 && (t.tag < 832 || t.tag > 835))
-            $fatal(1,"TMA read tag");
-          yang_noc_pkg::WR: if (t.tag < 416 || t.tag > 831) $fatal(1,"TMA write tag");
-          yang_noc_pkg::TMA_REDUCE: $fatal(1,"TMA Reduce has no execution port");
-          default: ;  // PF has no client tag
-        endcase
+        if (t.kind == yang_noc_pkg::TMA_REDUCE) $fatal(1,"TMA Reduce has no execution port");
       end
     end
   end
